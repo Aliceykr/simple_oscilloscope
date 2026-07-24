@@ -3,24 +3,25 @@
 #include "ads8688.h"
 #include "lcd.h"
 
-#define CAPTURE_COUNT          1024U
-#define WAVE_X_START           1U
-#define WAVE_X_END             (LCD_W - 1U)
-#define WAVE_POINT_COUNT       (WAVE_X_END - WAVE_X_START)
-#define CH0_Y_TOP              32U
-#define CH0_Y_BOTTOM           130U
-#define CH1_Y_TOP              141U
-#define CH1_Y_BOTTOM           (LCD_H - 2U)
-#define GRID_STEP_X            40U
-#define TARGET_PERIOD_SAMPLES  120U
-#define DISPLAY_PERIODS_X10    25U
-#define MIN_SAMPLE_INTERVAL_US 10U
-#define MAX_SAMPLE_INTERVAL_US 100000U
-#define START_INTERVAL_US      10U
-#define MIN_SIGNAL_SPAN        64U
-#define ADS_FULL_SCALE_MV      5120U
-#define MAX_PERIOD_INTERVALS   32U
-#define MAX_CONNECT_DELTA      16U
+#define CHANNEL_COUNT           2U
+#define CAPTURE_COUNT           1024U
+#define WAVE_X_START            1U
+#define WAVE_X_END              (LCD_W - 1U)
+#define WAVE_POINT_COUNT        (WAVE_X_END - WAVE_X_START)
+#define CH0_Y_TOP               32U
+#define CH0_Y_BOTTOM            130U
+#define CH1_Y_TOP               141U
+#define CH1_Y_BOTTOM            (LCD_H - 2U)
+#define GRID_STEP_X             40U
+#define TARGET_PERIOD_SAMPLES   120U
+#define DISPLAY_PERIODS_X10     25U
+#define MIN_SAMPLE_INTERVAL_US  10U
+#define MAX_SAMPLE_INTERVAL_US  100000U
+#define START_INTERVAL_US       10U
+#define MIN_SIGNAL_SPAN         64U
+#define ADS_FULL_SCALE_MV       5120U
+#define MAX_PERIOD_INTERVALS    32U
+#define MAX_CONNECT_DELTA       16U
 
 typedef struct
 {
@@ -29,30 +30,20 @@ typedef struct
   uint8_t valid;
 } PeriodResult;
 
-static uint16_t capture[2][CAPTURE_COUNT];
-static uint16_t capture_index;
-static uint32_t sample_interval_us;
-static uint32_t cycles_per_us;
-static uint32_t next_sample_cycle;
-static uint32_t last_capture_cycle;
-static uint64_t capture_elapsed_cycles;
-static uint16_t locked_period;
-static uint8_t lock_count;
-
-static uint16_t scale_to_y(uint16_t raw, uint16_t raw_min, uint16_t raw_max,
-                           uint16_t y_top, uint16_t y_bottom)
+typedef struct
 {
-  uint32_t span = (uint32_t)raw_max - raw_min;
-  uint32_t height = (uint32_t)y_bottom - y_top;
+  uint16_t capture_index;
+  uint16_t locked_period;
+  uint32_t sample_interval_us;
+  uint32_t next_sample_cycle;
+  uint32_t last_sample_cycle;
+  uint64_t elapsed_cycles;
+  uint8_t lock_count;
+} ChannelState;
 
-  if (span < MIN_SIGNAL_SPAN)
-  {
-    return (uint16_t)((y_top + y_bottom) / 2U);
-  }
-
-  return (uint16_t)(y_bottom -
-      (((uint32_t)(raw - raw_min) * height) / span));
-}
+static uint16_t capture[CHANNEL_COUNT][CAPTURE_COUNT];
+static ChannelState channel_state[CHANNEL_COUNT];
+static uint32_t cycles_per_us;
 
 static void get_range(uint8_t channel, uint16_t start, uint16_t count,
                       uint16_t *raw_min, uint16_t *raw_max)
@@ -84,6 +75,21 @@ static void get_range(uint8_t channel, uint16_t start, uint16_t count,
 
   *raw_min = low;
   *raw_max = high;
+}
+
+static uint16_t scale_to_y(uint16_t raw, uint16_t raw_min, uint16_t raw_max,
+                           uint16_t y_top, uint16_t y_bottom)
+{
+  uint32_t span = (uint32_t)raw_max - raw_min;
+  uint32_t height = (uint32_t)y_bottom - y_top;
+
+  if (span < MIN_SIGNAL_SPAN)
+  {
+    return (uint16_t)((y_top + y_bottom) / 2U);
+  }
+
+  return (uint16_t)(y_bottom -
+      (((uint32_t)(raw - raw_min) * height) / span));
 }
 
 static PeriodResult detect_period(uint8_t channel)
@@ -182,9 +188,11 @@ static void draw_sample_column(uint16_t x, uint16_t old_y, uint16_t new_y,
   }
 }
 
-static void show_measurements(uint8_t channel, uint16_t period_samples,
-                              uint16_t base_x, uint16_t color)
+static void show_measurements(uint8_t channel, uint16_t period_samples)
 {
+  ChannelState *state = &channel_state[channel];
+  uint16_t base_x = (channel == 0U) ? 4U : 164U;
+  uint16_t color = (channel == 0U) ? YELLOW : CYAN;
   uint16_t index;
   uint16_t raw_min = 0xFFFFU;
   uint16_t raw_max = 0U;
@@ -207,7 +215,7 @@ static void show_measurements(uint8_t channel, uint16_t period_samples,
 
   vpp_mv = (((uint32_t)raw_max - raw_min) * ADS_FULL_SCALE_MV + 32767U) /
            65535U;
-  average_sample_cycles = (uint32_t)(capture_elapsed_cycles /
+  average_sample_cycles = (uint32_t)(state->elapsed_cycles /
                           (CAPTURE_COUNT - 1U));
   if ((period_samples != 0U) && (average_sample_cycles != 0U))
   {
@@ -215,6 +223,7 @@ static void show_measurements(uint8_t channel, uint16_t period_samples,
         ((uint64_t)period_samples * average_sample_cycles));
   }
 
+  LCD_Fill(base_x, 0U, (uint16_t)(base_x + 152U), 28U, BLACK);
   LCD_ShowString(base_x, 1U,
                  (channel == 0U) ? (const uint8_t *)"CH0 VPP:"
                                  : (const uint8_t *)"CH1 VPP:",
@@ -248,18 +257,19 @@ static void show_measurements(uint8_t channel, uint16_t period_samples,
   }
 }
 
-static void draw_waveforms(const PeriodResult *period)
+static void draw_channel(uint8_t channel, const PeriodResult *period)
 {
-  PeriodResult ch0_period;
-  uint16_t window_count;
-  uint16_t window_start;
-  uint16_t maximum_start;
-  uint16_t raw_min[2];
-  uint16_t raw_max[2];
-  uint16_t previous_y[2];
-  uint16_t x;
-
+  uint16_t y_top = (channel == 0U) ? CH0_Y_TOP : CH1_Y_TOP;
+  uint16_t y_bottom = (channel == 0U) ? CH0_Y_BOTTOM : CH1_Y_BOTTOM;
+  uint16_t color = (channel == 0U) ? YELLOW : CYAN;
   uint32_t desired = ((uint32_t)period->samples * DISPLAY_PERIODS_X10) / 10U;
+  uint16_t window_count;
+  uint16_t maximum_start;
+  uint16_t window_start;
+  uint16_t raw_min;
+  uint16_t raw_max;
+  uint16_t previous_y;
+  uint16_t x;
 
   if (desired < 8U)
   {
@@ -281,41 +291,30 @@ static void draw_waveforms(const PeriodResult *period)
     window_start = maximum_start;
   }
 
-  get_range(0U, window_start, window_count, &raw_min[0], &raw_max[0]);
-  get_range(1U, window_start, window_count, &raw_min[1], &raw_max[1]);
-
-  previous_y[0] = scale_to_y(capture[0][window_start], raw_min[0], raw_max[0],
-                             CH0_Y_TOP, CH0_Y_BOTTOM);
-  previous_y[1] = scale_to_y(capture[1][window_start], raw_min[1], raw_max[1],
-                             CH1_Y_TOP, CH1_Y_BOTTOM);
+  get_range(channel, window_start, window_count, &raw_min, &raw_max);
+  previous_y = scale_to_y(capture[channel][window_start], raw_min, raw_max,
+                          y_top, y_bottom);
 
   for (x = 0U; x < WAVE_POINT_COUNT; ++x)
   {
     uint16_t screen_x = (uint16_t)(WAVE_X_START + x);
     uint16_t source_index = (uint16_t)(window_start +
         (((uint32_t)x * (window_count - 1U)) / (WAVE_POINT_COUNT - 1U)));
-    uint16_t y0 = scale_to_y(capture[0][source_index], raw_min[0], raw_max[0],
-                             CH0_Y_TOP, CH0_Y_BOTTOM);
-    uint16_t y1 = scale_to_y(capture[1][source_index], raw_min[1], raw_max[1],
-                             CH1_Y_TOP, CH1_Y_BOTTOM);
+    uint16_t y = scale_to_y(capture[channel][source_index], raw_min, raw_max,
+                            y_top, y_bottom);
 
-    draw_grid_column(screen_x, CH0_Y_TOP, CH0_Y_BOTTOM);
-    draw_grid_column(screen_x, CH1_Y_TOP, CH1_Y_BOTTOM);
-    draw_sample_column(screen_x, previous_y[0], y0, YELLOW);
-    draw_sample_column(screen_x, previous_y[1], y1, CYAN);
-    previous_y[0] = y0;
-    previous_y[1] = y1;
+    draw_grid_column(screen_x, y_top, y_bottom);
+    draw_sample_column(screen_x, previous_y, y, color);
+    previous_y = y;
   }
 
-  ch0_period = detect_period(0U);
-  LCD_Fill(0U, 0U, LCD_W, 28U, BLACK);
-  show_measurements(0U, ch0_period.samples, 4U, YELLOW);
-  show_measurements(1U, period->samples, 164U, CYAN);
+  show_measurements(channel, period->samples);
 }
 
-static uint8_t adapt_timebase(uint16_t period_samples)
+static uint8_t adapt_timebase(uint8_t channel, uint16_t period_samples)
 {
-  uint32_t old_interval = sample_interval_us;
+  ChannelState *state = &channel_state[channel];
+  uint32_t old_interval = state->sample_interval_us;
   uint32_t new_interval;
 
   if (period_samples == 0U)
@@ -326,7 +325,7 @@ static uint8_t adapt_timebase(uint16_t period_samples)
 
     for (index = 0U; index < CAPTURE_COUNT; ++index)
     {
-      uint16_t value = capture[1][index];
+      uint16_t value = capture[channel][index];
       if (value < raw_min)
       {
         raw_min = value;
@@ -339,22 +338,22 @@ static uint8_t adapt_timebase(uint16_t period_samples)
 
     if (((uint32_t)raw_max - raw_min) < MIN_SIGNAL_SPAN)
     {
-      sample_interval_us = START_INTERVAL_US;
-      return (uint8_t)(sample_interval_us != old_interval);
+      state->sample_interval_us = START_INTERVAL_US;
+      return (uint8_t)(state->sample_interval_us != old_interval);
     }
 
-    if (sample_interval_us < (MAX_SAMPLE_INTERVAL_US / 2U))
+    if (state->sample_interval_us < (MAX_SAMPLE_INTERVAL_US / 2U))
     {
-      sample_interval_us *= 2U;
+      state->sample_interval_us *= 2U;
     }
     else
     {
-      sample_interval_us = MAX_SAMPLE_INTERVAL_US;
+      state->sample_interval_us = MAX_SAMPLE_INTERVAL_US;
     }
     return 1U;
   }
 
-  new_interval = (sample_interval_us * period_samples) /
+  new_interval = (state->sample_interval_us * period_samples) /
                  TARGET_PERIOD_SAMPLES;
   if (new_interval < MIN_SAMPLE_INTERVAL_US)
   {
@@ -365,12 +364,54 @@ static uint8_t adapt_timebase(uint16_t period_samples)
     new_interval = MAX_SAMPLE_INTERVAL_US;
   }
 
-  if ((new_interval < ((sample_interval_us * 3U) / 4U)) ||
-      (new_interval > ((sample_interval_us * 5U) / 4U)))
+  if ((new_interval < ((state->sample_interval_us * 3U) / 4U)) ||
+      (new_interval > ((state->sample_interval_us * 5U) / 4U)))
   {
-    sample_interval_us = new_interval;
+    state->sample_interval_us = new_interval;
   }
-  return (uint8_t)(sample_interval_us != old_interval);
+  return (uint8_t)(state->sample_interval_us != old_interval);
+}
+
+static uint8_t process_channel(uint8_t channel)
+{
+  ChannelState *state = &channel_state[channel];
+  PeriodResult period = detect_period(channel);
+  uint8_t timebase_changed = adapt_timebase(channel, period.samples);
+  uint8_t waveform_drawn = 0U;
+
+  if ((period.valid == 0U) || (timebase_changed != 0U))
+  {
+    state->locked_period = 0U;
+    state->lock_count = 0U;
+  }
+  else if ((state->locked_period == 0U) ||
+           ((uint32_t)((period.samples > state->locked_period)
+               ? (period.samples - state->locked_period)
+               : (state->locked_period - period.samples)) * 8U >
+            state->locked_period))
+  {
+    state->locked_period = period.samples;
+    state->lock_count = 1U;
+  }
+  else
+  {
+    state->locked_period = (uint16_t)(((uint32_t)state->locked_period * 3U +
+                                       period.samples) / 4U);
+    if (state->lock_count < 3U)
+    {
+      ++state->lock_count;
+    }
+    if (state->lock_count >= 2U)
+    {
+      draw_channel(channel, &period);
+      waveform_drawn = 1U;
+    }
+  }
+
+  state->capture_index = 0U;
+  state->next_sample_cycle = DWT->CYCCNT +
+      (state->sample_interval_us * cycles_per_us);
+  return waveform_drawn;
 }
 
 static void draw_static_screen(void)
@@ -394,8 +435,10 @@ static void draw_static_screen(void)
 
 void ADS_Waveform_Init(void)
 {
-  draw_static_screen();
+  uint8_t channel;
+  uint32_t now;
 
+  draw_static_screen();
   CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
   DWT->CYCCNT = 0U;
   DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
@@ -405,73 +448,64 @@ void ADS_Waveform_Init(void)
     cycles_per_us = 1U;
   }
 
-  capture_index = 0U;
-  sample_interval_us = START_INTERVAL_US;
-  next_sample_cycle = DWT->CYCCNT;
-  last_capture_cycle = next_sample_cycle;
-  capture_elapsed_cycles = 0U;
-  locked_period = 0U;
-  lock_count = 0U;
+  now = DWT->CYCCNT;
+  for (channel = 0U; channel < CHANNEL_COUNT; ++channel)
+  {
+    channel_state[channel].capture_index = 0U;
+    channel_state[channel].locked_period = 0U;
+    channel_state[channel].sample_interval_us = START_INTERVAL_US;
+    channel_state[channel].next_sample_cycle = now;
+    channel_state[channel].last_sample_cycle = now;
+    channel_state[channel].elapsed_cycles = 0U;
+    channel_state[channel].lock_count = 0U;
+  }
 }
 
 void ADS_Waveform_Task(void)
 {
   uint32_t now = DWT->CYCCNT;
-  uint16_t data[2];
+  uint8_t due[CHANNEL_COUNT];
+  uint8_t channel;
+  uint16_t data[CHANNEL_COUNT];
 
-  if ((int32_t)(now - next_sample_cycle) < 0)
+  due[0] = (uint8_t)((channel_state[0].capture_index < CAPTURE_COUNT) &&
+      ((int32_t)(now - channel_state[0].next_sample_cycle) >= 0));
+  due[1] = (uint8_t)((channel_state[1].capture_index < CAPTURE_COUNT) &&
+      ((int32_t)(now - channel_state[1].next_sample_cycle) >= 0));
+  if ((due[0] == 0U) && (due[1] == 0U))
   {
     return;
   }
 
-  Get_AUTO_RST_Mode_ADC_Data(2U, data);
-  if (capture_index == 0U)
+  Get_AUTO_RST_Mode_ADC_Data(CHANNEL_COUNT, data);
+  for (channel = 0U; channel < CHANNEL_COUNT; ++channel)
   {
-    capture_elapsed_cycles = 0U;
-  }
-  else
-  {
-    capture_elapsed_cycles += (uint32_t)(now - last_capture_cycle);
-  }
-  last_capture_cycle = now;
-  capture[0][capture_index] = data[0];
-  capture[1][capture_index] = data[1];
-  ++capture_index;
-  next_sample_cycle = now + (sample_interval_us * cycles_per_us);
+    ChannelState *state = &channel_state[channel];
 
-  if (capture_index >= CAPTURE_COUNT)
-  {
-    PeriodResult period = detect_period(1U);
-    uint8_t timebase_changed = adapt_timebase(period.samples);
-
-    if ((period.valid == 0U) || (timebase_changed != 0U))
+    if (due[channel] == 0U)
     {
-      locked_period = 0U;
-      lock_count = 0U;
+      continue;
     }
-    else if ((locked_period == 0U) ||
-             ((uint32_t)((period.samples > locked_period)
-                 ? (period.samples - locked_period)
-                 : (locked_period - period.samples)) * 8U > locked_period))
+
+    if (state->capture_index == 0U)
     {
-      locked_period = period.samples;
-      lock_count = 1U;
+      state->elapsed_cycles = 0U;
     }
     else
     {
-      locked_period = (uint16_t)(((uint32_t)locked_period * 3U +
-                                  period.samples) / 4U);
-      if (lock_count < 3U)
-      {
-        ++lock_count;
-      }
-      if (lock_count >= 2U)
-      {
-        draw_waveforms(&period);
-      }
+      state->elapsed_cycles += (uint32_t)(now - state->last_sample_cycle);
     }
+    state->last_sample_cycle = now;
+    capture[channel][state->capture_index++] = data[channel];
+    state->next_sample_cycle = now +
+        (state->sample_interval_us * cycles_per_us);
 
-    capture_index = 0U;
-    next_sample_cycle = DWT->CYCCNT + (sample_interval_us * cycles_per_us);
+  }
+
+  if ((channel_state[0].capture_index >= CAPTURE_COUNT) &&
+      (channel_state[1].capture_index >= CAPTURE_COUNT))
+  {
+    (void)process_channel(0U);
+    (void)process_channel(1U);
   }
 }
