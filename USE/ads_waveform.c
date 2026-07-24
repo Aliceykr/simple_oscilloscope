@@ -206,6 +206,29 @@ static void adapt_timebase(uint16_t period_samples)
 
   if (period_samples == 0U)
   {
+    uint16_t index;
+    uint16_t raw_min = 0xFFFFU;
+    uint16_t raw_max = 0U;
+
+    for (index = 0U; index < CAPTURE_COUNT; ++index)
+    {
+      uint16_t value = capture[1][index];
+      if (value < raw_min)
+      {
+        raw_min = value;
+      }
+      if (value > raw_max)
+      {
+        raw_max = value;
+      }
+    }
+
+    if (((uint32_t)raw_max - raw_min) < MIN_SIGNAL_SPAN)
+    {
+      sample_interval_us = 1000U;
+      return;
+    }
+
     if (sample_interval_us < (MAX_SAMPLE_INTERVAL_US / 2U))
     {
       sample_interval_us *= 2U;
