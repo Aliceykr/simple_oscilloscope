@@ -1,0 +1,27 @@
+--cpu=Cortex-M4.fp.sp --lto
+"8688\startup_stm32f407xx.o"
+"8688\main.o"
+"8688\gpio.o"
+"8688\stm32f4xx_it.o"
+"8688\stm32f4xx_hal_msp.o"
+"8688\lcd.o"
+"8688\ads8688.o"
+"8688\ads_waveform.o"
+"8688\stm32f4xx_hal_rcc.o"
+"8688\stm32f4xx_hal_rcc_ex.o"
+"8688\stm32f4xx_hal_flash.o"
+"8688\stm32f4xx_hal_flash_ex.o"
+"8688\stm32f4xx_hal_flash_ramfunc.o"
+"8688\stm32f4xx_hal_gpio.o"
+"8688\stm32f4xx_hal_dma_ex.o"
+"8688\stm32f4xx_hal_dma.o"
+"8688\stm32f4xx_hal_pwr.o"
+"8688\stm32f4xx_hal_pwr_ex.o"
+"8688\stm32f4xx_hal_cortex.o"
+"8688\stm32f4xx_hal.o"
+"8688\stm32f4xx_hal_exti.o"
+"8688\system_stm32f4xx.o"
+--strict --scatter "8688\8688.sct"
+--summary_stderr --info summarysizes --map --load_addr_map_info --xref --callgraph --symbols
+--info sizes --info totals --info unused --info veneers
+--list "8688.map" -o 8688\8688.axf
